@@ -4,7 +4,10 @@
 #include "board/can.h"
 #include "board/health.h"
 #include "board/crc.h"
-#ifdef STM32H7
+#ifdef STM32F4
+#include "board/stm32f4/lladc_declarations.h"
+#include "board/drivers/bxcan_declarations.h"
+#elif defined(STM32H7)
 #include "board/stm32h7/lladc_declarations.h"
 #endif
 
@@ -109,6 +112,7 @@ extern FDCAN_GlobalTypeDef *cans[PANDA_CAN_CNT];
 void can_clear_send(FDCAN_GlobalTypeDef *FDCANx, uint8_t can_number);
 void update_can_health_pkt(uint8_t can_number, uint32_t ir_reg);
 
+#endif // STM32H7
 
 // ******************** harness ********************
 
@@ -182,8 +186,6 @@ void init_interrupts(bool check_rate_limit);
 void nvic_enable(IRQn_Type irq);
 void nvic_disable(IRQn_Type irq);
 void nvic_check(void);
-
-#endif // STM32H7
 
 // ******************** registers ********************
 

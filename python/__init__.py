@@ -131,6 +131,11 @@ class Panda:
 
   # from https://github.com/commaai/openpilot/blob/103b4df18cbc38f4129555ab8b15824d1a672bdf/cereal/log.capnp#L648
   HW_TYPE_UNKNOWN = b'\x00'
+  HW_TYPE_WHITE_PANDA = b'\x01'
+  HW_TYPE_GREY_PANDA = b'\x02'
+  HW_TYPE_BLACK_PANDA = b'\x03'
+  HW_TYPE_UNO = b'\x05'
+  HW_TYPE_DOS = b'\x06'
   HW_TYPE_RED_PANDA = b'\x07'
   HW_TYPE_TRES = b'\x09'
   HW_TYPE_CUATRO = b'\x0a'
@@ -152,10 +157,11 @@ class Panda:
   HEALTH_FLAG_HARDFAULT_RESET = 1 << 8
   HEALTH_FLAG_HEARTBEAT_DISABLED = 1 << 9
 
+  F4_DEVICES = [HW_TYPE_WHITE_PANDA, HW_TYPE_GREY_PANDA, HW_TYPE_BLACK_PANDA, HW_TYPE_UNO, HW_TYPE_DOS]
   H7_DEVICES = [HW_TYPE_RED_PANDA, HW_TYPE_TRES, HW_TYPE_CUATRO, HW_TYPE_BODY]
-  SUPPORTED_DEVICES = H7_DEVICES
+  SUPPORTED_DEVICES = H7_DEVICES + F4_DEVICES
 
-  INTERNAL_DEVICES = (HW_TYPE_TRES, HW_TYPE_CUATRO)
+  INTERNAL_DEVICES = (HW_TYPE_DOS, HW_TYPE_TRES, HW_TYPE_CUATRO)
 
   HARNESS_STATUS_NC = 0
   HARNESS_STATUS_NORMAL = 1
@@ -166,6 +172,7 @@ class Panda:
 
     self._handle: BaseHandle
     self._handle_open = False
+    self._mcu_type: McuType | None = None
     self.can_rx_overflow_buffer = b''
     self._can_speed_kbps = can_speed_kbps
 
@@ -230,6 +237,7 @@ class Panda:
     self._serial = serial
     self._connect_serial = serial
     self._handle_open = True
+    self._mcu_type = self.get_mcu_type()
     self.health_version, self.can_version = self.get_packets_versions()
     logger.debug("connected")
 
@@ -277,6 +285,7 @@ class Panda:
   @classmethod
   def usb_connect(cls, serial, claim=True, no_error=False):
     handle, usb_serial, bootstub = None, None, None
+    bootstub_hw_type = None
     context = usb1.USBContext()
     context.open()
     try:
@@ -302,13 +311,16 @@ class Panda:
               handle.claimInterface(0)
               # handle.setInterfaceAltSetting(0, 0)  # Issue in USB stack
 
+            bcd = device.getbcdDevice()
+            if type(bcd) is int and 0 <= bcd <= 0xffff and bcd != 0x2300:
+              bootstub_hw_type = bytes([bcd >> 8])
             break
     except Exception:
       logger.exception("USB connect error")
 
     usb_handle = None
     if handle is not None:
-      usb_handle = PandaUsbHandle(handle)
+      usb_handle = PandaUsbHandle(handle, bootstub_hw_type=bootstub_hw_type)
     else:
       context.close()
 
@@ -355,7 +367,8 @@ class Panda:
 
   def reset(self, enter_bootstub=False, enter_bootloader=False, reconnect=True):
     if enter_bootstub or enter_bootloader:
-      assert (hw_type := self.get_type()) in self.SUPPORTED_DEVICES, f"Unknown HW: {hw_type}"
+      hw_type = self.get_type()
+      assert hw_type in self.SUPPORTED_DEVICES or (self.bootstub and hw_type.startswith(b"\xff\x00\xc1\x3e\xde\xad\xd0\x0d")), f"Unknown HW: {hw_type}"
 
     # no response is expected since it resets right away
     timeout = 5000 if isinstance(self._handle, PandaSpiHandle) else 15000
@@ -397,7 +410,10 @@ class Panda:
 
   @staticmethod
   def flasher_present(handle: BaseHandle) -> bool:
-    fr = handle.controlRead(Panda.REQUEST_IN, 0xb0, 0, 0, 0xc)
+    try:
+      fr = handle.controlRead(Panda.REQUEST_IN, 0xb0, 0, 0, 0xc)
+    except Exception:
+      return False
     return fr[4:8] == b"\xde\xad\xd0\x0d"
 
   @staticmethod
@@ -411,11 +427,14 @@ class Panda:
     apps_sectors_cumsum = accumulate(mcu_type.config.sector_sizes[1:])
     last_sector = next((i + 1 for i, v in enumerate(apps_sectors_cumsum) if v > len(code)), -1)
     assert last_sector >= 1, "Binary too small? No sector to erase."
-    assert last_sector < 7, "Binary too large! Risk of overwriting provisioning chunk."
+    assert last_sector < len(mcu_type.config.sector_sizes), "Binary too large! Risk of overwriting provisioning chunk."
+    if mcu_type == McuType.F4:
+      assert last_sector < 12, "F4 bootstubs support sectors 1..11"
 
     # UM2331 FLASH_SM_6, executing unused flash in the erased sectors faults
-    erased_size = sum(mcu_type.config.sector_sizes[1:last_sector + 1])
-    code = code + (Panda.FLASH_FILL * (erased_size // len(Panda.FLASH_FILL)))[len(code):]
+    if mcu_type == McuType.H7:
+      erased_size = sum(mcu_type.config.sector_sizes[1:last_sector + 1])
+      code = code + (Panda.FLASH_FILL * (erased_size // len(Panda.FLASH_FILL)))[len(code):]
 
     # unlock flash
     logger.info("flash: unlocking")
@@ -427,7 +446,7 @@ class Panda:
       handle.controlWrite(Panda.REQUEST_IN, 0xb2, i, 0, b'')
 
     # flash over EP2
-    STEP = 0x200
+    STEP = 0x200 if mcu_type == McuType.H7 else 0x10
     logger.info("flash: flashing")
     for i in range(0, len(code), STEP):
       handle.bulkWrite(2, code[i:i + STEP])
@@ -440,17 +459,22 @@ class Panda:
       pass
 
   def flash(self, fn=None, code=None, reconnect=True):
-    assert (hw_type := self.get_type()) in self.SUPPORTED_DEVICES, f"Unknown HW: {hw_type}"
+    mcu_type = self._mcu_type or self.get_mcu_type()
+    hw_type = self.get_type()
+    assert hw_type in self.SUPPORTED_DEVICES or (self.bootstub and hw_type.startswith(b"\xff\x00\xc1\x3e\xde\xad\xd0\x0d")), f"Unknown HW: {hw_type}"
 
     if self.up_to_date(fn=fn):
       logger.info("flash: already up to date")
       return
 
     if not fn:
-      fn = os.path.join(FW_PATH, McuType.H7.config.app_fn)
+      fn = os.path.join(FW_PATH, mcu_type.config.app_fn)
     assert os.path.isfile(fn)
     logger.debug("flash: main version is %s", self.get_version())
     if not self.bootstub:
+      self.reset(enter_bootstub=True)
+    elif not Panda.flasher_present(self._handle):
+      # PID looked like bootstub, but the device is still running app firmware (some legacy F4 variants)
       self.reset(enter_bootstub=True)
     assert(self.bootstub)
 
@@ -462,7 +486,7 @@ class Panda:
     logger.debug("flash: bootstub version is %s", self.get_version())
 
     # do flash
-    Panda.flash_static(self._handle, code, mcu_type=McuType.H7)
+    Panda.flash_static(self._handle, code, mcu_type=mcu_type)
 
     # reconnect
     if reconnect:
@@ -511,9 +535,12 @@ class Panda:
     return True
 
   def up_to_date(self, fn=None) -> bool:
-    current = self.get_signature()
+    try:
+      current = self.get_signature()
+    except Exception:
+      return False
     if fn is None:
-      fn = os.path.join(FW_PATH, McuType.H7.config.app_fn)
+      fn = os.path.join(FW_PATH, (self._mcu_type or self.get_mcu_type()).config.app_fn)
     expected = Panda.get_signature_from_firmware(fn)
     return (current == expected)
 
@@ -622,7 +649,29 @@ class Panda:
     return bytes(part_1 + part_2)
 
   def get_type(self):
-    return self._handle.controlRead(Panda.REQUEST_IN, 0xc1, 0, 0, 0x40)
+    result = self._handle.controlRead(Panda.REQUEST_IN, 0xc1, 0, 0, 0x40)
+    # Older USB bootstubs/firmware identify the board in bcdDevice instead of endpoint C1.
+    # Accept that identity when C1 didn't return a valid one-byte hardware type.
+    if (isinstance(self._handle, PandaUsbHandle) and
+        (result is None or len(result) != 1) and
+        self._handle.bootstub_hw_type in self.SUPPORTED_DEVICES):
+      return self._handle.bootstub_hw_type
+    return result
+
+  def get_mcu_type(self) -> McuType:
+    hw_type = self.get_type()
+    if hw_type in Panda.F4_DEVICES:
+      return McuType.F4
+    elif hw_type in Panda.H7_DEVICES:
+      return McuType.H7
+    elif getattr(self, "_mcu_type", None) is not None:
+      # during a bootstub reconnect the hw type endpoint may be unavailable; keep previous
+      return self._mcu_type
+    elif (getattr(self, "bootstub", False) and isinstance(hw_type, (bytes, bytearray)) and
+          hw_type.startswith(b"\xff\x00\xc1\x3e\xde\xad\xd0\x0d")):
+      # Oldest bootstubs don't report MCU type; all H7 bootstubs have C1 or bcdDevice.
+      return McuType.F4
+    raise ValueError(f"unknown HW type: {hw_type}")
 
   def get_packets_versions(self):
     dat = self._handle.controlRead(Panda.REQUEST_IN, 0xdd, 0, 0, 8)
@@ -650,7 +699,7 @@ class Panda:
     return self._serial
 
   def get_dfu_serial(self):
-    return PandaDFU.st_serial_to_dfu_serial(self._serial, McuType.H7)
+    return PandaDFU.st_serial_to_dfu_serial(self._serial, self._mcu_type or self.get_mcu_type())
 
   def get_uid(self):
     """

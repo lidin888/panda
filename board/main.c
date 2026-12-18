@@ -16,13 +16,19 @@
 
 #include "board/drivers/can_common.h"
 
+#ifdef STM32H7
 #include "board/drivers/fdcan.h"
+#else
+#include "board/drivers/bxcan.h"
+#endif
 
 #include "board/sys/power_saving.h"
 
 #include "board/can_comms.h"
 #include "board/main_comms.h"
+#ifdef STM32H7
 #include "board/drivers/self_test.h"
+#endif
 
 // ****************************** safety mode ******************************
 
@@ -32,7 +38,9 @@ void set_safety_mode(uint16_t mode, uint16_t param) {
   if ((faults & PERMANENT_FAULTS) != 0U) {
     mode_copy = SAFETY_SILENT;
   }
+  #ifdef STM32H7
   mpu_safety_open();
+  #endif
   int err = set_safety_hooks(mode_copy, param);
   if (err == -1) {
     print("Error: safety set mode failed. Falling back to SILENT\n");
@@ -41,7 +49,9 @@ void set_safety_mode(uint16_t mode, uint16_t param) {
     // TERMINAL ERROR: we can't continue if SILENT safety mode isn't succesfully set
     assert_fatal(err == 0, "Error: Failed setting SILENT mode. Hanging\n");
   }
+  #ifdef STM32H7
   mpu_safety_close();
+  #endif
   safety_tx_blocked = 0;
   safety_rx_invalid = 0;
 
@@ -192,9 +202,13 @@ static void tick_handler(void) {
         siren_countdown -= 1U;
       }
 
+      #ifdef STM32H7
       mpu_safety_open();
+      #endif
       safety_heartbeat_check();
+      #ifdef STM32H7
       mpu_safety_close();
+      #endif
 
       if (!heartbeat_disabled) {
         // if the heartbeat has been gone for a while, go to SILENT safety mode and enter power save
@@ -213,10 +227,14 @@ static void tick_handler(void) {
           }
 
           // clear heartbeat engaged state
+          #ifdef STM32H7
           mpu_safety_open();
+          #endif
           safety_heartbeat(false);
           safety_heartbeat_mads(false);
+          #ifdef STM32H7
           mpu_safety_close();
+          #endif
 
           if (safety_setup.current_safety_mode != SAFETY_SILENT) {
             set_safety_mode(SAFETY_SILENT, 0U);
@@ -237,10 +255,14 @@ static void tick_handler(void) {
 
       // check registers
       check_registers();
+      #ifdef STM32H7
       clock_check();
+      #endif
       interrupt_timer_check();
       nvic_check();
+      #ifdef STM32H7
       check_option_bytes();
+      #endif
 
       // set ignition_can to false after 2s of no CAN seen
       if (ignition_can_cnt > 2U) {
@@ -252,16 +274,24 @@ static void tick_handler(void) {
       ignition_can_cnt += 1U;
 
       // synchronous safety check
+      #ifdef STM32H7
       mpu_safety_open();
+      #endif
       safety_tick();
+      #ifdef STM32H7
       mpu_safety_close();
+      #endif
       if (safety_redundancy_fault) {
         fault_occurred(FAULT_SAFETY_REDUNDANCY);
       }
+      #ifdef STM32H7
       mpu_check();
+      #endif
     }
 
+    #ifdef STM32H7
     self_test_tick();
+    #endif
 
     loop_counter++;
     loop_counter %= 8U;
@@ -281,17 +311,25 @@ int main(void) {
   // shouldn't have interrupts here, but just in case
   disable_interrupts();
 
+  #ifdef STM32F4
+  can_init_buffers();
+  #endif
+
   // init early devices
   clock_init();
   peripherals_init();
+  #ifdef STM32H7
   clock_check_init();
+  #endif
   detect_board_type();
   led_init();
   // red+green leds enabled until succesful USB/SPI init, as a debug indicator
   led_set(LED_RED, true);
   led_set(LED_GREEN, true);
   adc_init(ADC1);
+#ifdef STM32H7
   dts_init();
+#endif
 
   // print hello
   print("\n\n\n************************ MAIN START ************************\n");
@@ -315,7 +353,9 @@ int main(void) {
     fan_init();
   }
 
+  #ifdef STM32H7
   mpu_init();
+  #endif
 
   // init to SILENT and can silent
   set_safety_mode(SAFETY_SILENT, 0U);
@@ -331,7 +371,9 @@ int main(void) {
   interrupts[TICK_TIMER_IRQ].min_call_rate = 4U;
   tick_timer_init();
 
+  #ifdef STM32H7
   self_test_init();
+  #endif
 
   // enable USB (right before interrupts or enum can fail!)
   usb_init();
@@ -355,22 +397,29 @@ int main(void) {
   }
   fault_cookie = 0U;
   // cleared so the next boot shows only its own reset
+#ifdef STM32H7
   print("RSR 0x"); puth(RCC->RSR); print("\n");
   RCC->RSR |= RCC_RSR_RMVF;
+#else
+  print("CSR 0x"); puth(RCC->CSR); print("\n");
+  RCC->CSR |= RCC_CSR_RMVF;
+#endif
 
   print("**** INTERRUPTS ON ****\n");
   enable_interrupts();
 
   // LED should keep on blinking all the time
   while (true) {
-    #ifdef ALLOW_DEBUG
+    #if defined(ALLOW_DEBUG) && defined(STM32H7)
     if (stop_mode_requested) {
       enter_stop_mode();
     }
     #endif
     if (!power_save_enabled) {
       // ADC_SM_3, takes milliseconds so not in an interrupt
+      #ifdef STM32H7
       adc_check(current_board->avdd_mV);
+      #endif
 
       // useful for debugging, fade breaks = panda is overloaded
       for (uint32_t fade = 0U; fade < MAX_LED_FADE; fade += 1U) {
@@ -387,11 +436,13 @@ int main(void) {
         delay((MAX_LED_FADE - fade) >> 4);
       }
     } else {
+      #ifdef STM32H7
       if ((hw_type == HW_TYPE_CUATRO) && !current_board->read_som_gpio()) {
         assert_fatal(safety_setup.current_safety_mode == SAFETY_SILENT, "Error: Entering low power mode while not in SAFETY_SILENT. Hanging\n");
         enter_stop_mode(); // deep sleep, wakes on CAN or SBU activity
         assert_fatal(false, "Error: enter_stop_mode returned after system reset. Hanging\n");
       }
+      #endif
       // cppcheck-suppress misra-c2012-17.3 ; CMSIS __WFI macro expands to inline asm
       __WFI();
       SCB->SCR &= ~SCB_SCR_SLEEPDEEP_Msk;

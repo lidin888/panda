@@ -54,8 +54,12 @@ static int get_health_pkt(void *dat) {
 
   health->sound_output_level_pkt = sound_output_level;
 
+#ifdef STM32H7
   float temperature_encoded = (CLAMP(dts_get_temperature(), -40.0f, 214.5f) + 40.0f) + 0.5f;
   health->temperature_pkt = (uint8_t)temperature_encoded;
+#else
+  health->temperature_pkt = 0U;
+#endif
 
   health->controls_allowed_sp_pkt = (uint8_t)(((safety.controls_allowed || safety.controls_allowed_lateral) ? 1U : 0U) | (safety.controls_allowed ? 2U : 0U));
 
@@ -68,7 +72,7 @@ void comms_endpoint2_write(const uint8_t *data, uint32_t len) {
   UNUSED(len);
 }
 
-#ifdef ALLOW_DEBUG
+#if defined(ALLOW_DEBUG) && defined(STM32H7)
 static void __attribute__((noinline)) stack_guard_hit(void) {
   volatile uint32_t frame[4];
   frame[0] = 0U;
@@ -105,7 +109,7 @@ int comms_control_handler(ControlPacket_t *req, uint8_t *resp) {
       resp_len = 2;
       break;
     // **** 0xb5: request deep sleep, wakes on CAN or SBU
-    #ifdef ALLOW_DEBUG
+    #if defined(ALLOW_DEBUG) && defined(STM32H7)
     case 0xb5:
       set_safety_mode(SAFETY_SILENT, 0U);
       set_power_save_state(true);
@@ -258,11 +262,15 @@ int comms_control_handler(ControlPacket_t *req, uint8_t *resp) {
     case 0xdf:
       // you can only set this if you are in a non car safety mode
       if (!is_car_safety_mode(safety_setup.current_safety_mode)) {
+        #ifdef STM32H7
         mpu_safety_open();
+        #endif
         safety_alternative_experience(req->param1);
         safety_param_sp(req->param2);
         safety_mads_alternative_experience();
+        #ifdef STM32H7
         mpu_safety_close();
+        #endif
       }
       break;
     // **** 0xe5: set CAN loopback (for testing)
@@ -287,7 +295,7 @@ int comms_control_handler(ControlPacket_t *req, uint8_t *resp) {
         bus_config[req->param1].canfd_auto = req->param2 > 0U;
       }
       break;
-    #ifdef ALLOW_DEBUG
+    #if defined(ALLOW_DEBUG) && defined(STM32H7)
     // **** 0xea: inject fault, for testing
     case 0xea:
       if (req->param1 < 32U) {
@@ -394,10 +402,14 @@ int comms_control_handler(ControlPacket_t *req, uint8_t *resp) {
         heartbeat_tick_counter = 0U;
         heartbeat_lost = false;
         heartbeat_disabled = false;
+        #ifdef STM32H7
         mpu_safety_open();
+        #endif
         safety_heartbeat(req->param1 == 1U);
         safety_heartbeat_mads(req->param2 == 1U);
+        #ifdef STM32H7
         mpu_safety_close();
+        #endif
         break;
       }
     // **** 0xf6: set siren enabled

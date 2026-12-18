@@ -15,6 +15,11 @@ dist/
 build/
 pandacan.egg-info/
 obj/
+# keep F4 (black panda) firmware in the repo
+!board/obj/
+board/obj/*
+!board/obj/panda.bin.signed
+!board/obj/bootstub.panda.bin
 examples/output.csv
 .DS_Store
 .vscode*

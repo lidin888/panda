@@ -30,3 +30,13 @@ uint32_t microsecond_timer_get(void) {
 }
 
 typedef uint32_t GPIO_TypeDef;
+
+// restored STM32F4 board descriptors use ADC channel configs and interrupt IDs
+#define NUM_INTERRUPTS 102U
+typedef enum {
+  SysTick_IRQn = -1,
+  NonMaskableInt_IRQn = -14,
+  HardFault_IRQn = -13,
+} IRQn_Type;
+typedef struct ADC_TypeDef ADC_TypeDef;
+#include "board/stm32f4/lladc_declarations.h"
